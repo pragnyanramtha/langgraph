@@ -96,7 +96,7 @@ class ProtocolSseTransport:
         if response.status_code in (202, 204):
             return None
         payload = orjson.loads(response.content)
-        if not isinstance(payload, dict) or "command_id" not in payload:
+        if not isinstance(payload, dict) or "id" not in payload:
             raise RuntimeError("Protocol command did not return a valid response.")
         return payload
 
