@@ -94,6 +94,9 @@ class AsyncThreadStream:
         self._next_command_id = 1
         self._next_subscription_id = 1
         self._subscriptions: dict[int, _Subscription] = {}
+        self._seen_event_ids: set[str] = set()
+        self._shared_stream: EventStreamHandle | None = None
+        self._shared_stream_filter: dict[str, Any] | None = None
         self.run = RunModule(self)
 
     async def __aenter__(self) -> AsyncThreadStream:
@@ -131,6 +134,8 @@ class AsyncThreadStream:
         self._closed = True
         if self._events_handle is not None:
             await self._events_handle.close()
+        if self._shared_stream is not None:
+            await self._shared_stream.close()
         if self._transport is not None:
             await self._transport.close()
 
@@ -144,6 +149,29 @@ class AsyncThreadStream:
     def _unregister_subscription(self, subscription_id: int) -> None:
         """Remove a subscription from the registry. No-op if already absent."""
         self._subscriptions.pop(subscription_id, None)
+
+    def _ensure_shared_stream(self, params: dict[str, Any]) -> AsyncIterator[Event]:
+        """Open or reuse the shared SSE and return a deduped async iterator.
+
+        Intermediate API used by Task 3 tests; replaced by the public
+        `subscribe()` API in Task 5. No rotation yet — the first call's
+        filter is used verbatim.
+        """
+        if self._transport is None:
+            raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
+        if self._shared_stream is None:
+            self._shared_stream = self._transport.open_event_stream(params)
+            self._shared_stream_filter = params
+        return self._dedup_iter(self._shared_stream.events)
+
+    async def _dedup_iter(self, source: AsyncIterator[Event]) -> AsyncIterator[Event]:
+        async for event in source:
+            event_id = event.get("event_id")
+            if event_id is not None:
+                if event_id in self._seen_event_ids:
+                    continue
+                self._seen_event_ids.add(event_id)
+            yield event
 
     async def _send_command(
         self, method: str, params: dict[str, Any]
