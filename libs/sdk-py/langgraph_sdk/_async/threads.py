@@ -759,6 +759,7 @@ class ThreadsClient:
             thread_id=thread_id if thread_id is not None else str(uuid.uuid4()),
             assistant_id=assistant_id,
             headers=headers,
+            explicit_thread_id=thread_id is not None,
         )
 
     async def join_stream(

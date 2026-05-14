@@ -178,6 +178,41 @@ async def _close_after(handle: EventStreamHandle, *, delay: float = 0.0) -> None
     await handle.close()
 
 
+class _OutputAwaitable:
+    """Awaitable that waits for lifecycle completion then fetches durable thread state.
+
+    Multiple awaiters share one underlying task (idempotent task caching).
+    """
+
+    def __init__(self, thread: AsyncThreadStream) -> None:
+        self._thread = thread
+        self._task: asyncio.Task[Any] | None = None
+
+    def __await__(self):  # type: ignore[override]
+        return self._get_task().__await__()
+
+    def _get_task(self) -> asyncio.Task[Any]:
+        if self._task is None or (self._task.done() and self._task.cancelled()):
+            self._task = asyncio.create_task(self._fetch())
+        return self._task
+
+    async def _fetch(self) -> Any:
+        """Fetch terminal thread state, waiting for the lifecycle if needed."""
+        # Fast path: explicit thread_id with no run in flight — state may already
+        # be terminal so we can skip the lifecycle wait entirely.
+        if self._thread._can_return_existing_state_immediately():
+            state = await self._thread._fetch_state()
+            if self._thread._state_is_terminal(state):
+                return state["values"]
+
+        # Normal path: wait for the lifecycle terminal signal.
+        terminal = await self._thread._wait_for_run_done()
+        if terminal.error is not None:
+            raise terminal.error
+        state = await self._thread._fetch_state()
+        return state["values"]
+
+
 class AsyncThreadStream:
     """Async context manager for one thread's v3 streaming session.
 
@@ -192,11 +227,13 @@ class AsyncThreadStream:
         thread_id: str,
         assistant_id: str,
         headers: Mapping[str, str] | None = None,
+        explicit_thread_id: bool = False,
     ) -> None:
         self._http = http
         self._headers = dict(headers or {})
         self.thread_id = thread_id
         self.assistant_id = assistant_id
+        self._explicit_thread_id = explicit_thread_id
         self._closed = False
         self._transport: ProtocolSseTransport | None = None
         self._events_handle: AsyncIterator[Event] | None = None
@@ -215,6 +252,7 @@ class AsyncThreadStream:
         self._run_seen: bool = False
         self._run_done: asyncio.Future[_RunTerminal] | None = None
         self.run = RunModule(self)
+        self.output = _OutputAwaitable(self)
 
     async def __aenter__(self) -> AsyncThreadStream:
         if self._closed:
@@ -500,6 +538,42 @@ class AsyncThreadStream:
                         )
                     )
             return
+
+    async def _fetch_state(self) -> dict[str, Any]:
+        """Fetch the current thread state from the REST endpoint."""
+        return await self._http.get(
+            f"/threads/{self.thread_id}/state",
+            headers=self._headers or None,
+        )
+
+    def _state_is_terminal(self, state: dict[str, Any]) -> bool:
+        """Return `True` if the thread state has no pending tasks or next nodes."""
+        return not state.get("next") and not state.get("tasks")
+
+    def _can_return_existing_state_immediately(self) -> bool:
+        """Return `True` if we can try the REST state before waiting on the lifecycle.
+
+        True only when the caller passed an explicit `thread_id` (not a minted
+        UUID) and no run has been seen yet, indicating a potential reattach to
+        an already-terminal thread.
+        """
+        return self._explicit_thread_id and not self._run_seen
+
+    async def _wait_for_run_done(self) -> _RunTerminal:
+        """Await `_run_done`, raising if the stream was never entered or no run exists.
+
+        Raises:
+            RuntimeError: stream not entered, or no run started and no explicit
+                thread_id was provided.
+        """
+        if self._run_done is None:
+            raise RuntimeError("AsyncThreadStream not entered — use async with")
+        if not self._run_seen and not self._explicit_thread_id:
+            raise RuntimeError(
+                "thread.output: no run has been started and no explicit thread_id "
+                "was provided. Call thread.run.start() first."
+            )
+        return await self._run_done
 
     def _apply_lifecycle_event(self, event: Event) -> None:
         """Update `interrupted` / `interrupts` / `_run_done` from a lifecycle or input event."""
