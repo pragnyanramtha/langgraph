@@ -212,7 +212,7 @@ class AsyncThreadStream:
         self._transport = ProtocolSseTransport(
             client=self._http.client,
             thread_id=self.thread_id,
-            headers=self._headers or None,
+            headers=self._headers,
         )
         return self
 
