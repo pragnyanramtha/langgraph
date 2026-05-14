@@ -101,7 +101,7 @@ class AsyncThreadStream:
         self.assistant_id = assistant_id
         self._closed = False
         self._transport: ProtocolSseTransport | None = None
-        self._events_handle: EventStreamHandle | None = None
+        self._events_handle: AsyncIterator[Event] | None = None
         self._next_command_id = 1
         self._next_subscription_id = 1
         self._subscriptions: dict[int, _Subscription] = {}
@@ -127,25 +127,21 @@ class AsyncThreadStream:
     def events(self) -> AsyncIterator[Event]:
         """Raw async iterator of every `Event` the server emits for this thread.
 
-        Opens one SSE subscription on first access; the same iterator is returned
-        on subsequent accesses (consumed once). Terminates when the stream closes
-        (server hangup, `__aexit__`, or transport-level close).
+        Equivalent to `self.subscribe(_ALL_CHANNELS)`. Kept for API stability;
+        prefer `subscribe(...)` with a narrower filter when you know what you
+        want.
         """
         if self._transport is None:
             raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
         if self._events_handle is None:
-            self._events_handle = self._transport.open_event_stream(
-                {"channels": _ALL_CHANNELS}
-            )
-        return self._events_handle.events
+            self._events_handle = self.subscribe(_ALL_CHANNELS)
+        return self._events_handle
 
     async def close(self) -> None:
         """Tear down the thread stream. Idempotent."""
         if self._closed:
             return
         self._closed = True
-        if self._events_handle is not None:
-            await self._events_handle.close()
         if self._fanout_task is not None:
             self._fanout_task.cancel()
             with contextlib.suppress(Exception, asyncio.CancelledError):
@@ -193,6 +189,8 @@ class AsyncThreadStream:
     ) -> AsyncGenerator[Event, None]:
         sub = self._register_subscription(params)
         try:
+            if self._closed:
+                return
             await self._reconcile_stream(params)
             self._ensure_fanout_running()
             while True:
