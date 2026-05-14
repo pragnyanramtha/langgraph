@@ -215,6 +215,52 @@ class _OutputAwaitable:
         return state["values"]
 
 
+class _ValuesProjection:
+    """Typed projection for `thread.values`.
+
+    Supports both `await thread.values` (delegates to `thread.output`) and
+    `async for snapshot in thread.values` (REST snapshot then live stream events).
+    Each `async for` loop creates an independent iterator with its own subscription
+    and REST fetch — no shared buffer or deduplication across iterators.
+    """
+
+    def __init__(self, thread: AsyncThreadStream) -> None:
+        self._thread = thread
+
+    def __await__(self) -> Generator[Any, None, Any]:
+        """Await terminal state values; equivalent to `await thread.output`."""
+        return self._thread.output.__await__()
+
+    def __aiter__(self) -> AsyncIterator[Any]:
+        """Iterate over state snapshots: REST state first, then live values events."""
+        return self._values_iter()
+
+    async def _values_iter(self) -> AsyncGenerator[Any, None]:
+        if self._thread._transport is None:
+            raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
+        params: SubscribeParams = {"channels": ["values"]}
+        sub = self._thread._register_subscription(params)
+        try:
+            await self._thread._reconcile_stream(params)
+            self._thread._ensure_fanout_running()
+            # Stream is ready; fetch current REST state as first snapshot.
+            state = await self._thread._fetch_state()
+            yield state["values"]
+            # Yield subsequent snapshots from the live subscription queue.
+            while True:
+                item = await sub.queue.get()
+                if item is None:
+                    return
+                params_field = item.get("params") or {}
+                data = (
+                    params_field.get("data") if isinstance(params_field, dict) else None
+                )
+                if data is not None:
+                    yield data
+        finally:
+            self._thread._unregister_subscription(sub.id)
+
+
 class AsyncThreadStream:
     """Async context manager for one thread's v3 streaming session.
 
@@ -255,6 +301,7 @@ class AsyncThreadStream:
         self._run_done: asyncio.Future[_RunTerminal] | None = None
         self.run = RunModule(self)
         self.output = _OutputAwaitable(self)
+        self.values = _ValuesProjection(self)
 
     async def __aenter__(self) -> AsyncThreadStream:
         if self._closed:
