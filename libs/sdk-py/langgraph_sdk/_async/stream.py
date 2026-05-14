@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
@@ -188,10 +188,12 @@ class _OutputAwaitable:
         self._thread = thread
         self._task: asyncio.Task[Any] | None = None
 
-    def __await__(self):  # type: ignore[override]
+    def __await__(self) -> Generator[Any, None, Any]:
         return self._get_task().__await__()
 
     def _get_task(self) -> asyncio.Task[Any]:
+        # Cancelled tasks are re-created (caller can retry); errored tasks are kept so
+        # second awaiters share the same error without a duplicate REST call.
         if self._task is None or (self._task.done() and self._task.cancelled()):
             self._task = asyncio.create_task(self._fetch())
         return self._task
