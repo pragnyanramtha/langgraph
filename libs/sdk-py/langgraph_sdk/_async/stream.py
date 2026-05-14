@@ -15,12 +15,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 
 from langchain_protocol import Event, SubscribeParams
 
 from langgraph_sdk._async.http import HttpClient
+from langgraph_sdk.stream.controller import StreamController, _Subscription
 from langgraph_sdk.stream.transport import EventStreamHandle, ProtocolSseTransport
 
 
@@ -38,17 +39,6 @@ class _RunTerminal:
 
     status: Literal["completed", "errored"]
     error: BaseException | None = None
-
-
-@dataclass
-class _Subscription:
-    """Internal record for one active subscription on an `AsyncThreadStream`."""
-
-    id: int
-    params: SubscribeParams
-    queue: asyncio.Queue = field(default_factory=asyncio.Queue)
-    # Why: asyncio.Queue[Event | None] as a subscript in the field annotation
-    # causes a type error with ty; bare asyncio.Queue is accepted.
 
 
 # All public protocol channels used by the raw `events` surface.
@@ -168,16 +158,6 @@ class RunModule:
         return await self._owner._send_command("input.respond", params)
 
 
-async def _close_after(handle: EventStreamHandle, *, delay: float = 0.0) -> None:
-    """Close a handle, optionally after a brief delay. Used to detach
-    closing the old stream from the synchronous rotation step so the new
-    stream can absorb server-side replayed events first.
-    """
-    if delay:
-        await asyncio.sleep(delay)
-    await handle.close()
-
-
 class _OutputAwaitable:
     """Awaitable that waits for lifecycle completion then fetches durable thread state.
 
@@ -284,14 +264,9 @@ class AsyncThreadStream:
         self._explicit_thread_id = explicit_thread_id
         self._closed = False
         self._transport: ProtocolSseTransport | None = None
+        self._controller: StreamController | None = None
         self._events_handle: AsyncIterator[Event] | None = None
         self._next_command_id = 1
-        self._next_subscription_id = 1
-        self._subscriptions: dict[int, _Subscription] = {}
-        self._seen_event_ids: set[str] = set()
-        self._shared_stream: EventStreamHandle | None = None
-        self._shared_stream_filter: dict[str, Any] | None = None
-        self._fanout_task: asyncio.Task[None] | None = None
         self.interrupted: bool = False
         self.interrupts: list[InterruptPayload] = []
         self._lifecycle_watcher_task: asyncio.Task[None] | None = None
@@ -311,6 +286,7 @@ class AsyncThreadStream:
             thread_id=self.thread_id,
             headers=self._headers,
         )
+        self._controller = StreamController(self._transport, self._await_run_start_gate)
         # Create the run-done future here (async context guarantees a running loop).
         self._run_done = asyncio.get_running_loop().create_future()
         # Start the lifecycle watcher immediately so reattach and thread.output
@@ -350,25 +326,53 @@ class AsyncThreadStream:
                 await self._lifecycle_watcher_task
         if self._lifecycle_watcher_handle is not None:
             await self._lifecycle_watcher_handle.close()
-        if self._fanout_task is not None:
-            self._fanout_task.cancel()
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await self._fanout_task
-        if self._shared_stream is not None:
-            await self._shared_stream.close()
+        if self._controller is not None:
+            await self._controller.close()
         if self._transport is not None:
             await self._transport.close()
 
+    # ------------------------------------------------------------------
+    # Delegation to StreamController
+    # ------------------------------------------------------------------
+
     def _register_subscription(self, params: SubscribeParams) -> _Subscription:
-        """Allocate a subscription id and add it to the registry."""
-        sub = _Subscription(id=self._next_subscription_id, params=params)
-        self._next_subscription_id += 1
-        self._subscriptions[sub.id] = sub
-        return sub
+        """Allocate a subscription and add it to the controller's registry."""
+        if self._controller is None:
+            raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
+        return self._controller.register_subscription(params)
 
     def _unregister_subscription(self, subscription_id: int) -> None:
-        """Remove a subscription from the registry. No-op if already absent."""
-        self._subscriptions.pop(subscription_id, None)
+        """Remove a subscription from the controller's registry. No-op if absent."""
+        if self._controller is not None:
+            self._controller.unregister_subscription(subscription_id)
+
+    def _ensure_fanout_running(self) -> None:
+        """Start the controller fan-out task if it is not already running."""
+        if self._controller is not None:
+            self._controller.ensure_fanout_running()
+
+    async def _reconcile_stream(self, candidate_filter: SubscribeParams) -> None:
+        """Ensure the shared SSE covers `candidate_filter` (delegates to controller)."""
+        if self._controller is None:
+            raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
+        await self._controller.reconcile_stream(candidate_filter)
+
+    async def _dedup_iter(self, source: AsyncIterator[Event]) -> AsyncIterator[Event]:
+        """Deduplicate events by `event_id` (delegates to controller)."""
+        if self._controller is None:
+            raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
+        async for event in self._controller._dedup_iter(source):
+            yield event
+
+    # Expose controller's shared-stream for tests that inspect it directly.
+    @property
+    def _shared_stream(self) -> EventStreamHandle | None:
+        return self._controller._shared_stream if self._controller is not None else None
+
+    # Expose controller's subscription registry for tests that inspect it directly.
+    @property
+    def _subscriptions(self) -> dict[int, _Subscription]:
+        return self._controller._subscriptions if self._controller is not None else {}
 
     def subscribe(
         self,
@@ -408,104 +412,6 @@ class AsyncThreadStream:
                 yield item
         finally:
             self._unregister_subscription(sub.id)
-
-    def _ensure_fanout_running(self) -> None:
-        if self._fanout_task is None or self._fanout_task.done():
-            self._fanout_task = asyncio.create_task(self._fanout())
-
-    async def _fanout(self) -> None:
-        """Single consumer of the shared SSE; routes events to subscriptions.
-
-        Why: rotation in `_reconcile_stream` replaces `_shared_stream` mid-loop.
-        Re-read `self._shared_stream` on each outer iteration so we always
-        consume from the current handle. The old handle's iterator exhausts
-        naturally after `_close_after` closes it.
-        """
-        from langgraph_sdk.stream.subscription import matches_subscription
-
-        while not self._closed:
-            shared = self._shared_stream
-            if shared is None:
-                return
-            try:
-                async for event in self._dedup_iter(shared.events):
-                    if self._closed:
-                        break
-                    for sub in list(self._subscriptions.values()):
-                        if matches_subscription(event, sub.params):
-                            sub.queue.put_nowait(event)
-            except Exception:
-                # Pump errored — close all subscription queues so consumers
-                # don't hang.
-                for sub in self._subscriptions.values():
-                    sub.queue.put_nowait(None)
-                raise
-            if self._shared_stream is shared:
-                # No rotation happened; stream genuinely ended.
-                break
-            # Rotation: loop again to pick up the new _shared_stream.
-
-        # Terminate consumers cleanly on shutdown / stream-end.
-        for sub in self._subscriptions.values():
-            sub.queue.put_nowait(None)
-
-    async def _reconcile_stream(self, candidate_filter: SubscribeParams) -> None:
-        """Ensure the shared SSE covers `candidate_filter`. Rotate if not.
-
-        Open-new-before-close-old: any events buffered server-side between
-        the two opens are replayed on the new SSE, and the per-thread
-        `_seen_event_ids` set dedupes the overlap. Awaits `new_stream.ready`
-        so the HTTP connection is established before returning, guaranteeing
-        that both old and new streams are simultaneously connected during
-        rotation (enabling correct peak-count tracking and dedup correctness).
-        """
-        await self._await_run_start_gate()
-        from langgraph_sdk.stream.subscription import filter_covers
-
-        if self._transport is None:
-            raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
-
-        if (
-            self._shared_stream is not None
-            and self._shared_stream_filter is not None
-            and filter_covers(self._shared_stream_filter, dict(candidate_filter))
-        ):
-            return  # Existing stream is sufficient.
-
-        new_filter = self._compute_current_union(extra=candidate_filter)
-        new_stream = self._transport.open_event_stream(new_filter)
-        old_stream = self._shared_stream
-        self._shared_stream = new_stream
-        self._shared_stream_filter = new_filter
-        # Await the new stream's ready future so the HTTP connection is
-        # established before we schedule the old stream's close. This ensures
-        # old and new are simultaneously open during the rotation window.
-        await new_stream.ready
-        if old_stream is not None:
-            # Schedule the old stream's close as a separate task so the
-            # caller doesn't pay close() latency in the rotation hot path.
-            asyncio.create_task(_close_after(old_stream))  # noqa: RUF006
-
-    def _compute_current_union(
-        self, extra: SubscribeParams | None = None
-    ) -> dict[str, Any]:
-        from langgraph_sdk.stream.subscription import compute_union_filter
-
-        filters: list[dict[str, Any]] = [
-            dict(sub.params) for sub in self._subscriptions.values()
-        ]
-        if extra is not None:
-            filters.append(dict(extra))
-        return compute_union_filter(filters)
-
-    async def _dedup_iter(self, source: AsyncIterator[Event]) -> AsyncIterator[Event]:
-        async for event in source:
-            event_id = event.get("event_id")
-            if event_id is not None:
-                if event_id in self._seen_event_ids:
-                    continue
-                self._seen_event_ids.add(event_id)
-            yield event
 
     async def _send_command(
         self, method: str, params: dict[str, Any]
