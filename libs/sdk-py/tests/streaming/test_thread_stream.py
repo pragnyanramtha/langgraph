@@ -9,6 +9,7 @@ import pytest
 from langgraph_sdk._async.http import HttpClient
 from langgraph_sdk._async.stream import AsyncThreadStream
 from langgraph_sdk._async.threads import ThreadsClient
+from langgraph_sdk.stream.transport import ProtocolSseTransport
 from streaming._events import lifecycle_event, values_event
 from streaming._fake_server import FakeServer
 
@@ -176,6 +177,7 @@ async def test_aexit_closes_transport():
         async with stream:
             inner_transport = stream._transport
         assert inner_transport is not None
+        assert isinstance(inner_transport, ProtocolSseTransport)
         assert inner_transport._closed is True
 
 
@@ -522,3 +524,25 @@ async def test_run_respond_raises_when_explicit_interrupt_id_not_outstanding():
             thread.interrupted = True
             with pytest.raises(RuntimeError, match="does not match"):
                 await thread.run.respond("yes", interrupt_id="nonexistent")
+
+
+async def test_threads_stream_accepts_websocket_transport_option():
+    async with httpx.AsyncClient(base_url="http://test") as raw:
+        threads = ThreadsClient(HttpClient(raw))
+        stream = threads.stream(
+            thread_id="t-1",
+            assistant_id="agent",
+            transport="websocket",
+        )
+    assert stream._transport_kind == "websocket"
+
+
+async def test_threads_stream_rejects_unknown_transport_option():
+    async with httpx.AsyncClient(base_url="http://test") as raw:
+        threads = ThreadsClient(HttpClient(raw))
+        with pytest.raises(ValueError, match="transport"):
+            threads.stream(
+                thread_id="t-1",
+                assistant_id="agent",
+                transport="bogus",  # ty: ignore[invalid-argument-type]
+            )

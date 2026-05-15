@@ -23,9 +23,11 @@ from langchain_protocol import Event, SubscribeParams
 
 from langgraph_sdk._sync.http import SyncHttpClient
 from langgraph_sdk.stream.sync_controller import SyncStreamController, _SyncSubscription
-from langgraph_sdk.stream.transport.sync_http import (
+from langgraph_sdk.stream.transport import (
     SyncEventStreamHandle,
     SyncProtocolSseTransport,
+    SyncProtocolTransport,
+    SyncProtocolWebSocketTransport,
 )
 
 
@@ -997,14 +999,16 @@ class SyncThreadStream:
         assistant_id: str,
         headers: Mapping[str, str] | None = None,
         explicit_thread_id: bool = False,
+        transport_kind: Literal["sse", "websocket"] = "sse",
     ) -> None:
         self._http = http
         self._headers = dict(headers or {})
         self.thread_id = thread_id
         self.assistant_id = assistant_id
         self._explicit_thread_id = explicit_thread_id
+        self._transport_kind = transport_kind
         self._closed = False
-        self._transport: SyncProtocolSseTransport | None = None
+        self._transport: SyncProtocolTransport | None = None
         self._controller: SyncStreamController | None = None
         self._next_command_id = 1
         self.interrupted: bool = False
@@ -1028,7 +1032,12 @@ class SyncThreadStream:
     def __enter__(self) -> SyncThreadStream:
         if self._closed:
             raise RuntimeError("SyncThreadStream is closed and cannot be re-entered.")
-        self._transport = SyncProtocolSseTransport(
+        transport_cls = (
+            SyncProtocolWebSocketTransport
+            if self._transport_kind == "websocket"
+            else SyncProtocolSseTransport
+        )
+        self._transport = transport_cls(
             client=self._http.client,
             thread_id=self.thread_id,
             headers=self._headers,

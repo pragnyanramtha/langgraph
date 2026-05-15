@@ -733,6 +733,7 @@ class ThreadsClient:
         *,
         assistant_id: str,
         headers: Mapping[str, str] | None = None,
+        transport: Literal["sse", "websocket"] = "sse",
     ) -> AsyncThreadStream:
         """Open a v3 thread-centric streaming session.
 
@@ -750,16 +751,21 @@ class ThreadsClient:
             assistant_id: assistant the run will use. Required.
             headers: optional headers forwarded on every command and SSE
                 request for this stream session.
+            transport: event transport to use — `"sse"` (default) or
+                `"websocket"`.
 
         Returns:
             An `AsyncThreadStream` to use as an async context manager.
         """
+        if transport not in ("sse", "websocket"):
+            raise ValueError("transport must be 'sse' or 'websocket'.")
         return AsyncThreadStream(
             http=self.http,
             thread_id=thread_id if thread_id is not None else str(uuid.uuid4()),
             assistant_id=assistant_id,
             headers=headers,
             explicit_thread_id=thread_id is not None,
+            transport_kind=transport,
         )
 
     async def join_stream(
