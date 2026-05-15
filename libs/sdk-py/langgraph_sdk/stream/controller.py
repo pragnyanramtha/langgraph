@@ -15,7 +15,7 @@ from typing import Any
 
 from langchain_protocol import Event, SubscribeParams
 
-from langgraph_sdk.stream.transport import EventStreamHandle, ProtocolSseTransport
+from langgraph_sdk.stream.transport import AsyncProtocolTransport, EventStreamHandle
 
 
 @dataclass
@@ -48,7 +48,7 @@ class StreamController:
     `AsyncThreadStream` delegate here.
 
     Args:
-        transport: the `ProtocolSseTransport` bound to this thread session.
+        transport: the `AsyncProtocolTransport` bound to this thread session.
         run_start_gate: zero-argument async callable that resolves once the
             current `run.start` has committed server-side (no-op when no
             run is in flight).
@@ -56,7 +56,7 @@ class StreamController:
 
     def __init__(
         self,
-        transport: ProtocolSseTransport,
+        transport: AsyncProtocolTransport,
         run_start_gate: Callable[[], Awaitable[None]],
         *,
         max_reconnect_attempts: int = 5,

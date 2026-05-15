@@ -11,9 +11,9 @@ from typing import Any
 from langchain_protocol import Event, SubscribeParams
 
 from langgraph_sdk.stream.subscription import compute_union_filter, filter_covers
-from langgraph_sdk.stream.transport.sync_http import (
+from langgraph_sdk.stream.transport import (
     SyncEventStreamHandle,
-    SyncProtocolSseTransport,
+    SyncProtocolTransport,
 )
 
 
@@ -29,7 +29,7 @@ class _SyncSubscription:
 class SyncStreamController:
     """Owns the sync shared SSE handle, subscription registry, and fan-out thread."""
 
-    def __init__(self, transport: SyncProtocolSseTransport) -> None:
+    def __init__(self, transport: SyncProtocolTransport) -> None:
         self._transport = transport
         self._next_subscription_id = 1
         self._subscriptions: dict[int, _SyncSubscription] = {}
