@@ -343,7 +343,7 @@ class _MessagesProjection:
             self._thread._unregister_subscription(sub.id)
 
     async def _drain_inbox(
-        self, inbox: "asyncio.Queue[Event | None]"
+        self, inbox: asyncio.Queue[Event | None]
     ) -> AsyncGenerator[AsyncChatModelStream, None]:
         """Drain a pre-filled inbox of messages events, yielding one stream per message."""
         from langchain_core.language_models.chat_model_stream import (
@@ -456,7 +456,7 @@ class ScopedStreamHandle:
     def __init__(
         self,
         *,
-        thread: "AsyncThreadStream",
+        thread: AsyncThreadStream,
         path: tuple[str, ...],
         graph_name: str | None,
         trigger_call_id: str | None,
@@ -506,7 +506,7 @@ class ScopedStreamHandle:
 class _HandleMessagesProjection:
     """Messages projection that drains a `ScopedStreamHandle`'s messages inbox."""
 
-    def __init__(self, handle: "ScopedStreamHandle") -> None:
+    def __init__(self, handle: ScopedStreamHandle) -> None:
         self._handle = handle
 
     def __aiter__(self) -> AsyncIterator[Any]:
@@ -563,7 +563,7 @@ class _HandleMessagesProjection:
 class _HandleToolCallsProjection:
     """Tool calls projection that drains a `ScopedStreamHandle`'s tools inbox."""
 
-    def __init__(self, handle: "ScopedStreamHandle") -> None:
+    def __init__(self, handle: ScopedStreamHandle) -> None:
         self._handle = handle
 
     def __aiter__(self) -> AsyncIterator[Any]:
@@ -624,15 +624,15 @@ class _HandleToolCallsProjection:
 class _HandleSubgraphsProjection:
     """Subgraphs projection that drains a `ScopedStreamHandle`'s tasks inbox."""
 
-    def __init__(self, handle: "ScopedStreamHandle") -> None:
+    def __init__(self, handle: ScopedStreamHandle) -> None:
         self._handle = handle
 
-    def __aiter__(self) -> AsyncIterator["ScopedStreamHandle"]:
+    def __aiter__(self) -> AsyncIterator[ScopedStreamHandle]:
         return self._subgraphs_iter()
 
     def _route_sibling_inboxes_to_grandchildren(
         self,
-        active: "dict[tuple[str, ...], ScopedStreamHandle]",
+        active: dict[tuple[str, ...], ScopedStreamHandle],
     ) -> None:
         """Drain non-blocking events from parent's messages/tools inboxes to grandchildren.
 
@@ -658,7 +658,7 @@ class _HandleSubgraphsProjection:
                 event_params = event.get("params") or {}
                 ns_tuple = tuple(_event_namespace(event_params))
                 routed = False
-                for child_path, grandchild in active.items():
+                for _child_path, grandchild in active.items():
                     grandchild_len = len(grandchild.path)
                     if (
                         len(ns_tuple) >= grandchild_len
@@ -674,9 +674,9 @@ class _HandleSubgraphsProjection:
                     # Not a grandchild event — put it back for the handle projection.
                     inbox.put_nowait(event)
 
-    async def _subgraphs_iter(self) -> AsyncGenerator["ScopedStreamHandle", None]:
+    async def _subgraphs_iter(self) -> AsyncGenerator[ScopedStreamHandle, None]:
         seen: set[tuple[str, ...]] = set()
-        active: dict[tuple[str, ...], "ScopedStreamHandle"] = {}
+        active: dict[tuple[str, ...], ScopedStreamHandle] = {}
         scope = self._handle.path
         while True:
             item = await self._handle._tasks_inbox.get()
@@ -732,22 +732,20 @@ class _HandleSubgraphsProjection:
 class _SubgraphsProjection:
     """Discover direct child invocations for a namespace scope."""
 
-    def __init__(
-        self, thread: "AsyncThreadStream", scope: tuple[str, ...] = ()
-    ) -> None:
+    def __init__(self, thread: AsyncThreadStream, scope: tuple[str, ...] = ()) -> None:
         self._thread = thread
         self._scope = scope
 
-    def __aiter__(self) -> AsyncIterator["ScopedStreamHandle"]:
+    def __aiter__(self) -> AsyncIterator[ScopedStreamHandle]:
         return self._subgraphs_iter()
 
-    async def _subgraphs_iter(self) -> AsyncGenerator["ScopedStreamHandle", None]:
+    async def _subgraphs_iter(self) -> AsyncGenerator[ScopedStreamHandle, None]:
         if self._thread._transport is None:
             raise RuntimeError("AsyncThreadStream not entered - use `async with`.")
         params = _subgraph_subscription_params(self._scope)
         sub = self._thread._register_subscription(params)
         seen: set[tuple[str, ...]] = set()
-        active: dict[tuple[str, ...], "ScopedStreamHandle"] = {}
+        active: dict[tuple[str, ...], ScopedStreamHandle] = {}
         # Activate root inbox so scope-level messages events consumed here are
         # forwarded to `thread.messages` even after the shared SSE ends.
         root_inbox: asyncio.Queue[Event | None] | None = (
@@ -825,7 +823,7 @@ class _SubgraphsProjection:
         self,
         namespace: list[str],
         data: dict[str, Any],
-        active: "dict[tuple[str, ...], ScopedStreamHandle]",
+        active: dict[tuple[str, ...], ScopedStreamHandle],
     ) -> None:
         result_id = data.get("id")
         if not result_id:
