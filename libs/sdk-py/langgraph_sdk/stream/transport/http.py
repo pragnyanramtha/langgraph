@@ -45,12 +45,15 @@ class EventStreamHandle:
             stream closes (server hangup or `close()`).
         ready: resolves once HTTP response headers arrive; rejects on
             connection failure before headers.
+        done: resolves to `None` on clean end, or the post-ready stream
+            exception that ended the pump.
         close: invoke to cancel the underlying task and free the
             connection.
     """
 
     events: AsyncIterator[Event]
     ready: asyncio.Future[None]
+    done: asyncio.Future[BaseException | None]
     close: Callable[[], Awaitable[None]]
 
 
@@ -120,6 +123,7 @@ class ProtocolSseTransport:
 
         loop = asyncio.get_running_loop()
         ready: asyncio.Future[None] = loop.create_future()
+        done: asyncio.Future[BaseException | None] = loop.create_future()
         queue: asyncio.Queue[Event | None] = asyncio.Queue()
         cancel_event = asyncio.Event()
 
@@ -161,12 +165,18 @@ class ProtocolSseTransport:
                     part = sse_decoder.decode(b"")
                     if part is not None and isinstance(part.data, dict):
                         await queue.put(cast("Event", part.data))
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as err:
+                if not done.done():
+                    done.set_result(err)
                 raise
             except Exception as err:
                 if not ready.done():
                     ready.set_exception(err)
+                if not done.done():
+                    done.set_result(err)
             finally:
+                if not done.done():
+                    done.set_result(None)
                 await queue.put(None)  # sentinel: end of stream
 
         task = asyncio.create_task(pump())
@@ -188,7 +198,7 @@ class ProtocolSseTransport:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
-        return EventStreamHandle(events=aiter(), ready=ready, close=close)
+        return EventStreamHandle(events=aiter(), ready=ready, done=done, close=close)
 
     async def close(self) -> None:
         """Cancel any open event streams and mark the transport closed. Idempotent."""
