@@ -1217,25 +1217,24 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
         """
         checkpointer = ensure_valid_checkpointer(checkpointer)
 
-        serde_allowlist: set[tuple[str, ...]] | None = None
-        if _serde.STRICT_MSGPACK_ENABLED:
-            schema_types: list[type[Any]] = [
-                self.state_schema,
-                self.input_schema,
-                self.output_schema,
-            ]
-            if self.context_schema is not None:
-                schema_types.append(self.context_schema)
-            for node in self.nodes.values():
-                schema_types.append(node.input_schema)
-            for branches in self.branches.values():
-                for branch in branches.values():
-                    if branch.input_schema is not None:
-                        schema_types.append(branch.input_schema)
-            serde_allowlist = _serde.build_serde_allowlist(
-                schemas=schema_types,
-                channels=self.channels,
-            )
+        schema_types: list[type[Any]] = [
+            self.state_schema,
+            self.input_schema,
+            self.output_schema,
+        ]
+        if self.context_schema is not None:
+            schema_types.append(self.context_schema)
+        for node in self.nodes.values():
+            schema_types.append(node.input_schema)
+        for branches in self.branches.values():
+            for branch in branches.values():
+                if branch.input_schema is not None:
+                    schema_types.append(branch.input_schema)
+        serde_allowlist = _serde.build_serde_allowlist(
+            schemas=schema_types,
+            channels=self.channels,
+        )
+        if _serde.checkpointer_needs_allowlist(checkpointer):
             checkpointer = _serde.apply_checkpointer_allowlist(
                 checkpointer, serde_allowlist
             )

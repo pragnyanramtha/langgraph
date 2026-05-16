@@ -57,6 +57,27 @@ def apply_checkpointer_allowlist(
     return checkpointer.with_allowlist(allowlist)
 
 
+def checkpointer_needs_allowlist(checkpointer: Any) -> bool:
+    """Return True when graph schemas should be merged into the serde allowlist."""
+    if not checkpointer or checkpointer in (True, False):
+        return False
+    if STRICT_MSGPACK_ENABLED:
+        return True
+    return _serde_needs_allowlist(getattr(checkpointer, "serde", None))
+
+
+def _serde_needs_allowlist(serde: Any) -> bool:
+    if serde is None:
+        return False
+    allowed_msgpack_modules = getattr(serde, "_allowed_msgpack_modules", True)
+    if allowed_msgpack_modules is not True:
+        return True
+    inner = getattr(serde, "serde", None)
+    if inner is not None and inner is not serde:
+        return _serde_needs_allowlist(inner)
+    return False
+
+
 def curated_core_allowlist() -> set[tuple[str, ...]]:
     allowlist: set[tuple[str, ...]] = set()
     for name in (

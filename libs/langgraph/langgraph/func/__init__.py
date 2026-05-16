@@ -13,6 +13,7 @@ from typing import (
     cast,
     get_args,
     get_origin,
+    get_type_hints,
     overload,
 )
 
@@ -533,11 +534,17 @@ class entrypoint(Generic[ContextT]):
 
         # get input and output types
         sig = inspect.signature(func)
+        try:
+            type_hints = get_type_hints(func, include_extras=True)
+        except Exception:
+            type_hints = {}
         first_parameter_name = next(iter(sig.parameters.keys()), None)
         if not first_parameter_name:
             raise ValueError("Entrypoint function must have at least one parameter")
         input_type = (
-            sig.parameters[first_parameter_name].annotation
+            type_hints.get(
+                first_parameter_name, sig.parameters[first_parameter_name].annotation
+            )
             if sig.parameters[first_parameter_name].annotation
             is not inspect.Signature.empty
             else Any
@@ -552,16 +559,17 @@ class entrypoint(Generic[ContextT]):
             return value.save if isinstance(value, entrypoint.final) else value
 
         output_type, save_type = Any, Any
-        if sig.return_annotation is not inspect.Signature.empty:
+        return_annotation = type_hints.get("return", sig.return_annotation)
+        if return_annotation is not inspect.Signature.empty:
             # User does not parameterize entrypoint.final properly
             if (
-                sig.return_annotation is entrypoint.final
+                return_annotation is entrypoint.final
             ):  # Un-parameterized entrypoint.final
                 output_type = save_type = Any
             else:
-                origin = get_origin(sig.return_annotation)
+                origin = get_origin(return_annotation)
                 if origin is entrypoint.final:
-                    type_annotations = get_args(sig.return_annotation)
+                    type_annotations = get_args(return_annotation)
                     if len(type_annotations) != 2:
                         raise TypeError(
                             "Please an annotation for both the return_ and "
@@ -569,9 +577,9 @@ class entrypoint(Generic[ContextT]):
                             "For example, `-> entrypoint.final[int, str]` would assign a "
                             "return_ a type of `int` and save the type `str`."
                         )
-                    output_type, save_type = get_args(sig.return_annotation)
+                    output_type, save_type = type_annotations
                 else:
-                    output_type = save_type = sig.return_annotation
+                    output_type = save_type = return_annotation
 
         graph: Pregel[Any, ContextT, Any, Any] = Pregel(
             nodes={
@@ -607,13 +615,13 @@ class entrypoint(Generic[ContextT]):
             retry_policy=self.retry_policy or (),
             context_schema=self.context_schema,
         )
-        if _serde.STRICT_MSGPACK_ENABLED:
-            serde_allowlist = _serde.build_serde_allowlist(
-                schemas=[input_type, output_type, save_type]
-                + ([self.context_schema] if self.context_schema is not None else []),
-                channels=graph.channels,
-            )
-            graph._serde_allowlist = serde_allowlist
+        serde_allowlist = _serde.build_serde_allowlist(
+            schemas=[input_type, output_type, save_type]
+            + ([self.context_schema] if self.context_schema is not None else []),
+            channels=graph.channels,
+        )
+        graph._serde_allowlist = serde_allowlist
+        if _serde.checkpointer_needs_allowlist(graph.checkpointer):
             graph.checkpointer = _serde.apply_checkpointer_allowlist(
                 graph.checkpointer, serde_allowlist
             )
