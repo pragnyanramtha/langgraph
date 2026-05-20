@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from zoneinfo import ZoneInfo
 
 RESERVED_HEADERS = ("x-api-key",)
+BODY_HEADERS = {"content-length", "content-type"}
 
 NOT_PROVIDED = cast(None, object())
 
@@ -67,6 +68,13 @@ def _get_headers(
         headers["x-api-key"] = resolved_api_key
 
     return headers
+
+
+def _strip_body_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """Remove headers that imply a request body."""
+    return {
+        key: value for key, value in headers.items() if key.lower() not in BODY_HEADERS
+    }
 
 
 def _orjson_default(obj: Any) -> Any:

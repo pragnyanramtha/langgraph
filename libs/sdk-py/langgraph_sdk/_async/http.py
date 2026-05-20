@@ -14,6 +14,7 @@ import orjson
 
 from langgraph_sdk._shared.utilities import (
     _orjson_default,
+    _strip_body_headers,
     _validate_reconnect_location,
 )
 from langgraph_sdk.errors import _araise_for_status_typed
@@ -147,7 +148,10 @@ class HttpClient:
         reconnect_limit: int = 5,
     ) -> Any:
         """Send a request that automatically reconnects to Location header."""
-        request_headers, content = await _aencode_json(json)
+        if json is not None:
+            request_headers, content = await _aencode_json(json)
+        else:
+            request_headers, content = {}, None
         if headers:
             request_headers.update(headers)
         async with self.client.stream(
@@ -176,10 +180,11 @@ class HttpClient:
                     stacklevel=2,
                 )
                 await r.aclose()
+                reconnect_headers = _strip_body_headers(request_headers)
                 return await self.request_reconnect(
                     loc,
                     "GET",
-                    headers=request_headers,
+                    headers=reconnect_headers,
                     # don't pass on_response so it's only called once
                     reconnect_limit=reconnect_limit - 1,
                 )
@@ -202,11 +207,7 @@ class HttpClient:
         if headers:
             request_headers.update(headers)
 
-        reconnect_headers = {
-            key: value
-            for key, value in request_headers.items()
-            if key.lower() not in {"content-length", "content-type"}
-        }
+        reconnect_headers = _strip_body_headers(request_headers)
 
         last_event_id: str | None = None
         reconnect_path: str | None = None
